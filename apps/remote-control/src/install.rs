@@ -82,13 +82,33 @@ fn run(program: &str, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+fn log_native_error(error: &(dyn std::error::Error + 'static)) {
+    let mut cause = Some(error);
+    while let Some(error) = cause {
+        if let Some(code) = error.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error) {
+            crate::log!("install Win32 error: {code} (0x{:08X})", code as u32);
+        } else if let Some(error) = error.downcast_ref::<windows::core::Error>() {
+            crate::log!("install HRESULT: 0x{:08X}", error.code().0 as u32);
+        }
+        cause = std::error::Error::source(error);
+    }
+}
+
 /// Stops the service if it exists; returns whether it exists.
 fn stop_service(mgr: &ServiceManager) -> Result<bool> {
-    let Ok(svc) = mgr.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS | ServiceAccess::STOP) else {
-        return Ok(false);
+    let svc = match mgr.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS | ServiceAccess::STOP) {
+        Ok(svc) => svc,
+        Err(error) => {
+            crate::log!("install stage: open existing service failed; treating it as absent");
+            log_native_error(&error);
+            return Ok(false);
+        }
     };
     if svc.query_status()?.current_state != ServiceState::Stopped {
-        let _ = svc.stop();
+        if let Err(error) = svc.stop() {
+            crate::log!("install stage: stop existing service failed; continuing with existing behavior");
+            log_native_error(&error);
+        }
         wait_stopped(&svc)?;
         println!("  stopped the service");
     }
@@ -493,25 +513,50 @@ fn helper_exes() -> Vec<PathBuf> {
     v
 }
 
-pub fn install(allow: &[EndpointId], user_key: Option<&Path>, lobby: Option<u32>) -> Result<()> {
-    require_admin()?;
-    let user_key = user_key.map(Path::to_path_buf).unwrap_or_else(net::default_key_path);
-    let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
-    let exes = helper_exes();
-    let exists = stop_service(&mgr)?;
-    kill_leftover_helpers(&exes, lobby);
-    move_old_copies_back(&user_key)?;
-    let id = net::load_key(&user_key)?.public();
-    if !allow.is_empty() {
-        let mut s = Store::load(&store::devices_path(&user_key))?;
-        for a in allow {
-            s.add(*a).auto_accept = true;
+fn install_stage<T>(name: &str, action: impl FnOnce() -> Result<T>) -> Result<T> {
+    crate::log!("install stage begin: {name}");
+    match action() {
+        Ok(value) => {
+            crate::log!("install stage complete: {name}");
+            Ok(value)
         }
-        s.save()?;
+        Err(error) => {
+            crate::log!("install stage failed: {name}");
+            for cause in error.chain() {
+                log_native_error(cause);
+            }
+            Err(error.context(format!("install stage: {name}")))
+        }
     }
-    set_sas_policy()?;
-    let exe = live_exe()?;
-    add_firewall_rule(&exe)?;
+}
+
+pub fn install(allow: &[EndpointId], user_key: Option<&Path>, lobby: Option<u32>) -> Result<()> {
+    crate::log!("service install diagnostics v1, app={}, pid={}", crate::update::APP_VERSION, std::process::id());
+    install_stage("check administrator privileges", require_admin)?;
+    let user_key = user_key.map(Path::to_path_buf).unwrap_or_else(net::default_key_path);
+    let mgr = install_stage("connect to Service Control Manager", || {
+        Ok(ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)
+            .context("OpenSCManagerW: CONNECT | CREATE_SERVICE")?)
+    })?;
+    let exes = helper_exes();
+    let exists = install_stage("check and stop existing service", || stop_service(&mgr))?;
+    crate::log!("install existing service: {exists}");
+    kill_leftover_helpers(&exes, lobby);
+    install_stage("restore data from older installation", || move_old_copies_back(&user_key))?;
+    let id = install_stage("load device identity and update allowed devices", || {
+        let id = net::load_key(&user_key)?.public();
+        if !allow.is_empty() {
+            let mut s = Store::load(&store::devices_path(&user_key))?;
+            for a in allow {
+                s.add(*a).auto_accept = true;
+            }
+            s.save()?;
+        }
+        Ok(id)
+    })?;
+    install_stage("set Ctrl+Alt+Del policy", set_sas_policy)?;
+    let exe = install_stage("resolve executable path", || Ok(live_exe()?))?;
+    install_stage("configure Windows Firewall", || add_firewall_rule(&exe))?;
 
     let info = ServiceInfo {
         name: SERVICE_NAME.into(),
@@ -526,27 +571,32 @@ pub fn install(allow: &[EndpointId], user_key: Option<&Path>, lobby: Option<u32>
         account_password: None,
     };
     let access = ServiceAccess::START | ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG | ServiceAccess::CHANGE_CONFIG;
-    let svc = if exists {
-        let s = mgr.open_service(SERVICE_NAME, access)?;
-        // The start type stays as the user set it (开机自动在线).
-        let start_type = s.query_config()?.start_type;
-        s.change_config(&ServiceInfo { start_type, ..info })?;
-        println!("  service {SERVICE_NAME} now runs {}", exe.display());
-        s
-    } else {
-        let s = mgr.create_service(&info, access)?;
-        println!("  created service {SERVICE_NAME} (LocalSystem, starts with Windows), running {}", exe.display());
-        s
-    };
-    run("sc.exe", &["sdset", SERVICE_NAME, SERVICE_SDDL])?;
-    svc.start::<&str>(&[]).context("start the service")?;
-    for _ in 0..25 {
-        if svc.query_status()?.current_state == ServiceState::Running {
-            break;
+    let svc = install_stage(if exists { "update existing service configuration" } else { "create Windows service" }, || {
+        if exists {
+            let s = mgr.open_service(SERVICE_NAME, access).context("OpenServiceW: update existing service")?;
+            // The start type stays as the user set it (开机自动在线).
+            let start_type = s.query_config().context("QueryServiceConfigW: preserve start type")?.start_type;
+            s.change_config(&ServiceInfo { start_type, ..info }).context("ChangeServiceConfigW")?;
+            println!("  service {SERVICE_NAME} now runs {}", exe.display());
+            Ok(s)
+        } else {
+            let s = mgr.create_service(&info, access).context("CreateServiceW: remote-control, LocalSystem, auto start")?;
+            println!("  created service {SERVICE_NAME} (LocalSystem, starts with Windows), running {}", exe.display());
+            Ok(s)
         }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    println!("  service state: {:?}", svc.query_status()?.current_state);
+    })?;
+    install_stage("set service permissions", || run("sc.exe", &["sdset", SERVICE_NAME, SERVICE_SDDL]))?;
+    install_stage("start Windows service", || svc.start::<&str>(&[]).context("StartServiceW"))?;
+    let status = install_stage("verify service state", || {
+        for _ in 0..25 {
+            if svc.query_status().context("QueryServiceStatusEx: wait for running")?.current_state == ServiceState::Running {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Ok(svc.query_status().context("QueryServiceStatusEx: final state")?.current_state)
+    })?;
+    println!("  service state: {status:?}");
     println!("  the service uses this computer's device key, device list and settings ({})", user_key.display());
     println!("device id {id}");
     println!("logs: {}", user_key.parent().unwrap_or(&user_key).display());
