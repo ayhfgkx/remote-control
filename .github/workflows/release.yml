@@ -2,6 +2,8 @@ name: Release
 
 on:
   push:
+    branches:
+      - "diag/service-install-logs"
     tags:
       - "v*"
       - "pc-v*"
@@ -53,8 +55,8 @@ jobs:
           VERSION="${TAG#pc-}"
           VERSION="${VERSION#android-}"
           VERSION="${VERSION#v}"
-          if [[ -z "$TAG" && -n "${{ inputs.build_version }}" ]]; then
-            VERSION="${{ inputs.build_version }}"
+          if [[ -z "$TAG" ]]; then
+            VERSION="${{ inputs.build_version || '1.2.8' }}"
           fi
 
           TARGET="${{ inputs.target || 'auto' }}"
