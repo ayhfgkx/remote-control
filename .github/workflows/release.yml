@@ -12,6 +12,10 @@ on:
         description: "Optional release tag to publish (e.g. v1.2.3, pc-v1.2.3, android-v1.2.3); leave empty to build only"
         required: false
         default: ""
+      build_version:
+        description: "Version embedded in a build-only artifact when tag is empty"
+        required: false
+        default: ""
       target:
         description: "Which client(s) to build"
         required: false
@@ -49,6 +53,9 @@ jobs:
           VERSION="${TAG#pc-}"
           VERSION="${VERSION#android-}"
           VERSION="${VERSION#v}"
+          if [[ -z "$TAG" && -n "${{ inputs.build_version }}" ]]; then
+            VERSION="${{ inputs.build_version }}"
+          fi
 
           TARGET="${{ inputs.target || 'auto' }}"
           if [[ "$TARGET" == "auto" ]]; then

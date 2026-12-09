@@ -525,7 +525,7 @@ fn install_stage<T>(name: &str, action: impl FnOnce() -> Result<T>) -> Result<T>
             for cause in error.chain() {
                 log_native_error(cause);
             }
-            Err(error.context(format!("install stage: {name}")))
+            Err(anyhow::anyhow!("install stage failed: {name}"))
         }
     }
 }
