@@ -1299,6 +1299,8 @@ impl Renderer {
     /// Background-only animation tick (~24 fps): updates only the 80-byte bg cbuf
     /// and replays cached GPU egui buffers with zero CPU layout/tessellation.
     fn paint_bg_only(&mut self, bg: &BgAmbient, bg_time: f32) -> Result<()> {
+        diagnostics::stage(18);
+        let frame = diagnostics::bg_frame();
         if !self.has_cached_frame {
             return Ok(());
         }
@@ -1308,7 +1310,11 @@ impl Renderer {
         self.draw_bg(bg, bg_time)?;
         self.replay_egui_draws()?;
         unsafe {
+            diagnostics::stage(19);
             let hr = self.gpu.swap.Present(1, DXGI_PRESENT(0));
+            if frame == 1 || hr.is_err() {
+                crate::log!("lobby-diag: background Present returned HRESULT=0x{:08x}", hr.0 as u32);
+            }
             if hr.is_err() {
                 if is_device_lost(hr) {
                     self.recreate_after_device_lost()?;
@@ -1825,6 +1831,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
                         host.schedule_repaint(Instant::now());
                     }
                 }
+                diagnostics::stage(15);
                 host.next_bg_tick = Some(Instant::now() + BG_FRAME_INTERVAL);
             } else {
                 host.next_bg_tick = None;

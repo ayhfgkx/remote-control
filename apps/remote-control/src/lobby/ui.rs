@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use anyhow::Context;
 use egui::{
     self, Align, Align2, Color32, CornerRadius, FontData, FontFamily, FontId, Frame, Galley, Id, Layout, Margin,
     Order, Pos2, Rect, RectAlign, RichText, Sense, Shadow, Stroke, StrokeKind, TextEdit, UiBuilder, Vec2, WidgetInfo,
@@ -830,7 +831,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
             }
         },
     )
-    .map_err(|e| anyhow::anyhow!("lobby window: {e}"))
+    .context("lobby window")
 }
 
 /// egui draws its own text; `default_fonts` is disabled to keep the binary
