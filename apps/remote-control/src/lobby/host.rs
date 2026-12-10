@@ -1831,7 +1831,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
                         host.schedule_repaint(Instant::now());
                     }
                 }
-                diagnostics::stage(15);
+                diagnostics::bg_idle();
                 host.next_bg_tick = Some(Instant::now() + BG_FRAME_INTERVAL);
             } else {
                 host.next_bg_tick = None;

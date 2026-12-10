@@ -31,6 +31,7 @@ pub fn frame() -> u32 { FRAMES.fetch_add(1, Ordering::Relaxed) + 1 }
 pub fn event() { EVENTS.fetch_add(1, Ordering::Relaxed); }
 pub fn paint_attempts() -> u32 { FRAMES.load(Ordering::Relaxed) }
 pub fn bg_frame() -> u32 { BG_FRAMES.fetch_add(1, Ordering::Relaxed) + 1 }
+pub fn bg_idle() { STAGE.store(15, Ordering::Relaxed); }
 
 // Dropping the sender stops the observer, including on initialization failure.
 pub struct Observer { _stop: mpsc::Sender<()> }
