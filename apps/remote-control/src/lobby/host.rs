@@ -87,6 +87,7 @@ use windows::{
 };
 
 use crate::{gpu::compile_hlsl, theme};
+use super::diagnostics;
 
 const _: () = assert!(size_of::<epaint::Vertex>() == 20);
 const _: () = assert!(size_of::<Color32>() == 4);
@@ -729,9 +730,11 @@ struct Renderer {
 }
 
 fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext, D3D_FEATURE_LEVEL)> {
+    diagnostics::stage(4);
     let levels = [D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0];
     let mut last_err = None;
     for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+        crate::log!("lobby-diag: D3D11CreateDevice begin driver={driver:?}");
         let mut dev = None;
         let mut ctx = None;
         let mut level = D3D_FEATURE_LEVEL(0);
@@ -751,10 +754,14 @@ fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext, D3D_FEATURE_LEV
         match res {
             Ok(()) => {
                 if let (Some(d), Some(c)) = (dev, ctx) {
+                    crate::log!("lobby-diag: D3D11CreateDevice OK driver={driver:?} feature_level=0x{:x}", level.0);
                     return Ok((d, c, level));
                 }
             }
-            Err(e) => last_err = Some(e),
+            Err(e) => {
+                crate::log!("lobby-diag: D3D11CreateDevice failed driver={driver:?}: {e:#}");
+                last_err = Some(e);
+            }
         }
     }
     Err(anyhow::anyhow!("D3D11CreateDevice failed: {:?}", last_err))
@@ -773,9 +780,17 @@ fn create_gpu_core(hwnd: HWND, size: (u32, u32)) -> Result<GpuCore> {
     let (device, ctx, level) = create_device()?;
     let max_texture_side = if level.0 >= D3D_FEATURE_LEVEL_11_0.0 { 16384 } else { 8192 };
 
+    diagnostics::stage(5);
     let swap = unsafe {
         let dxgi_dev: IDXGIDevice = device.cast().context("IDXGIDevice")?;
         let adapter = dxgi_dev.GetAdapter().context("GetAdapter")?;
+        match adapter.GetDesc() {
+            Ok(desc) => {
+                let end = desc.Description.iter().position(|c| *c == 0).unwrap_or(desc.Description.len());
+                crate::log!("lobby-diag: adapter={} vendor=0x{:04x} device=0x{:04x} dedicated_video_bytes={}", String::from_utf16_lossy(&desc.Description[..end]), desc.VendorId, desc.DeviceId, desc.DedicatedVideoMemory);
+            }
+            Err(e) => crate::log!("lobby-diag: adapter description unavailable: {e:#}"),
+        }
         let factory: IDXGIFactory2 = adapter.GetParent().context("IDXGIFactory2")?;
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: size.0.max(1),
@@ -797,13 +812,17 @@ fn create_gpu_core(hwnd: HWND, size: (u32, u32)) -> Result<GpuCore> {
         swap
     };
 
+    crate::log!("lobby-diag: swap chain OK size={}x{} effect=SEQUENTIAL format=BGRA8", size.0, size.1);
     let rtv = create_rtv(&device, &swap)?;
+    diagnostics::stage(6);
 
     let vs_blob = compile_hlsl(HLSL, s!("vs_main"), s!("vs_4_0"))?;
     let ps_blob = compile_hlsl(HLSL, s!("ps_main"), s!("ps_4_0"))?;
     let bg_vs_blob = compile_hlsl(BG_HLSL, s!("vs_bg"), s!("vs_4_0"))?;
     let bg_ps_blob = compile_hlsl(BG_HLSL, s!("ps_bg"), s!("ps_4_0"))?;
 
+    crate::log!("lobby-diag: all four HLSL shaders compiled");
+    diagnostics::stage(7);
     let (vs, ps, bg_vs, bg_ps, input_layout, blend, rast, bg_rast, cbuf, bg_cbuf) = unsafe {
         let mut vs = None;
         device.CreateVertexShader(&vs_blob, None, Some(&mut vs)).context("CreateVertexShader")?;
@@ -1025,6 +1044,7 @@ impl Renderer {
     fn new(hwnd: HWND, size: (u32, u32)) -> Result<Self> {
         let size = (size.0.max(1), size.1.max(1));
         let gpu = create_gpu_core(hwnd, size)?;
+        crate::log!("lobby-diag: GPU renderer ready");
         Ok(Self {
             hwnd,
             size,
@@ -1410,7 +1430,11 @@ impl Renderer {
         self.has_cached_frame = true;
 
         unsafe {
+            diagnostics::stage(14);
             let hr = self.gpu.swap.Present(sync_interval, DXGI_PRESENT(0));
+            if diagnostics::paint_attempts() <= 3 || hr.is_err() {
+                crate::log!("lobby-diag: Present returned HRESULT=0x{:08x} sync_interval={sync_interval} device_status={:?}", hr.0 as u32, self.gpu.device.GetDeviceRemovedReason());
+            }
             if hr.is_err() {
                 if is_device_lost(hr) {
                     self.recreate_after_device_lost()?;
@@ -1486,10 +1510,14 @@ impl<A: LobbyApp> ActiveHost<A> {
     }
 
     fn paint(&mut self, event_loop: &ActiveEventLoop, in_resize: bool) {
+        let frame = diagnostics::frame();
+        let verbose = frame <= 3;
         let size = self.window.inner_size();
+        if verbose { crate::log!("lobby-diag: paint #{frame} begin size={}x{} scale={} visible={:?} minimized={:?} resize={in_resize}", size.width, size.height, self.window.scale_factor(), self.window.is_visible(), self.window.is_minimized()); }
         if size.width == 0 || size.height == 0 {
             return;
         }
+        diagnostics::stage(10);
         if let Err(e) = self.renderer.resize(size.width, size.height) {
             crate::log!("lobby resize failed: {e:#}");
             return;
@@ -1500,6 +1528,7 @@ impl<A: LobbyApp> ActiveHost<A> {
         raw_input.viewports.insert(ViewportId::ROOT, self.viewport_info.clone());
 
         let app = &mut self.app;
+        diagnostics::stage(11);
         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
             app.ui(ui);
         });
@@ -1540,7 +1569,9 @@ impl<A: LobbyApp> ActiveHost<A> {
         }
 
         let ppp = full_output.pixels_per_point;
+        diagnostics::stage(12);
         let primitives = self.egui_ctx.tessellate(full_output.shapes, ppp);
+        if verbose { crate::log!("lobby-diag: paint #{frame} tessellated primitives={} texture_updates={} ppp={ppp}", primitives.len(), full_output.textures_delta.set.len()); }
         let clear = self.app.clear_color();
         let bg = self.app.bg_ambient();
         self.advance_bg_time(&bg);
@@ -1548,6 +1579,7 @@ impl<A: LobbyApp> ActiveHost<A> {
         // redirection surface without stalling the modal drag loop; normal
         // frames VSync with Present(1, 0).
         let sync_interval = if in_resize { 0 } else { 1 };
+        diagnostics::stage(13);
         if let Err(e) = self.renderer.paint(clear, &bg, self.bg_time, ppp, &full_output.textures_delta, &primitives, sync_interval) {
             crate::log!("lobby paint failed: {e:#}");
             match self.renderer.recover() {
@@ -1559,6 +1591,8 @@ impl<A: LobbyApp> ActiveHost<A> {
                 Err(e) => crate::log!("lobby: graphics device lost, not made again: {e:#}"),
             }
         }
+        diagnostics::stage(15);
+        if verbose { crate::log!("lobby-diag: paint #{frame} returned; draws={} vertices={} indices={} cached={}", self.renderer.cached_draws.len(), self.renderer.scratch_verts.len(), self.renderer.scratch_indices.len(), self.renderer.has_cached_frame); }
         self.update_bg_schedule(&bg);
 
         if repaint_delay == Duration::ZERO {
@@ -1579,6 +1613,7 @@ struct Runner<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> {
 
 impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
     fn create_host(&mut self, event_loop: &ActiveEventLoop) -> Result<ActiveHost<A>> {
+        diagnostics::stage(2);
         let attrs = Window::default_attributes()
             .with_title(self.cfg.title)
             .with_inner_size(LogicalSize::new(self.cfg.inner_size[0], self.cfg.inner_size[1]))
@@ -1592,6 +1627,8 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
             _ => bail!("expected Win32 window handle"),
         };
 
+        crate::log!("lobby-diag: window created hwnd={:?} size={:?} scale={}", hwnd, window.inner_size(), window.scale_factor());
+        diagnostics::stage(3);
         install_no_erase(hwnd);
         LOBBY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
         MIN_W.store(self.cfg.min_inner_size[0] as u32, Ordering::Relaxed);
@@ -1623,6 +1660,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
         let phys = window.inner_size();
         let renderer = Renderer::new(hwnd, (phys.width.max(1), phys.height.max(1)))?;
 
+        diagnostics::stage(8);
         let egui_ctx = egui::Context::default();
         let proxy = self.proxy.clone();
         egui_ctx.set_request_repaint_callback(move |info| {
@@ -1643,7 +1681,9 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
         egui_winit::update_viewport_info(&mut viewport_info, &egui_ctx, &window, true);
 
         let init = self.init.take().expect("init called once");
+        diagnostics::stage(9);
         let app = init(&egui_ctx, hwnd);
+        crate::log!("lobby-diag: app/font initialization complete");
 
         let mut host = ActiveHost {
             window,
@@ -1665,7 +1705,9 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
         // coloured with zero white flash.
         host.paint(event_loop, false);
         if !self.cfg.hidden || super::tray::want_visible() {
+            diagnostics::stage(16);
             host.window.set_visible(true);
+            crate::log!("lobby-diag: show window returned visible={:?}", host.window.is_visible());
             host.window.request_redraw();
         }
         Ok(host)
@@ -1680,6 +1722,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
         match self.create_host(event_loop) {
             Ok(host) => self.host = Some(host),
             Err(e) => {
+                crate::log!("lobby-diag: create_host failed: {e:#}");
                 self.init_err = Some(e);
                 event_loop.exit();
             }
@@ -1699,6 +1742,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
         let Some(host) = self.host.as_mut() else {
             return;
         };
+        diagnostics::event();
         match event {
             WindowEvent::CloseRequested => {
                 host.app.on_close(&host.egui_ctx);
@@ -1808,9 +1852,11 @@ where
     A: LobbyApp,
     F: FnOnce(&egui::Context, HWND) -> A,
 {
+    diagnostics::stage(1);
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().context("EventLoop::build")?;
     let proxy = event_loop.create_proxy();
     let mut runner = Runner { cfg, proxy, init: Some(init), host: None, init_err: None };
+    diagnostics::stage(17);
     event_loop.run_app(&mut runner).context("EventLoop::run_app")?;
     if let Some(err) = runner.init_err {
         return Err(err);

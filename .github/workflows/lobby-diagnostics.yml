@@ -1,0 +1,32 @@
+name: Lobby white-screen diagnostics
+on:
+  push:
+    branches: [diag/lobby-white-screen-20261210]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      RC_BUILD_VERSION: 1.2.9
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: lobby-diagnostics-debug
+      - name: Compile and test lobby shaders
+        run: cargo test --locked -p remote-control --bin remote-control lobby::
+      - name: Build diagnostic executable
+        run: cargo build --locked -p remote-control
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-1.2.9-white-screen-diagnostics
+          path: target/debug/remote-control.exe
+          if-no-files-found: error
+          retention-days: 7

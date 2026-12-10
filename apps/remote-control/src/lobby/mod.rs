@@ -3,6 +3,7 @@
 //! notification area: closing the window hides it, 退出 there quits.
 
 mod backend;
+mod diagnostics;
 mod host;
 mod qr;
 mod tray;
@@ -175,6 +176,12 @@ pub fn run(a: LobbyArgs) -> Result<()> {
             std::process::id()
         );
     }
+    let _diagnostics = diagnostics::start();
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        crate::log!("lobby-diag: panic: {info}; backtrace={}", std::backtrace::Backtrace::force_capture());
+        previous_hook(info);
+    }));
     let deploy_outcome = if !backend::PREVIEW {
         crate::deploy::maybe_apply_adjacent_deploy_toml()
     } else {
@@ -206,7 +213,12 @@ pub fn run(a: LobbyArgs) -> Result<()> {
             std::process::exit(0);
         });
     }
+    crate::log!("lobby-diag: backend ready; entering UI, hidden={hidden}");
     let r = ui::run(b.clone(), hidden);
+    match &r {
+        Ok(()) => crate::log!("lobby-diag: UI event loop returned normally"),
+        Err(e) => crate::log!("lobby-diag: UI failed: {e:#}"),
+    }
     b.flush_undoables();
     b.goodbye(net::CLOSE_STOPPED);
     r

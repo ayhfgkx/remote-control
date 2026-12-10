@@ -838,7 +838,13 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
 /// Windows' UI icon font for `ICONS`).
 fn setup(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    let read = |paths: &[&str]| paths.iter().find_map(|p| std::fs::read(p).ok());
+    let read = |paths: &[&str]| {
+        let loaded = paths.iter().find_map(|p| {
+            std::fs::read(p).ok().inspect(|bytes| crate::log!("lobby-diag: font loaded {p}, {} bytes", bytes.len()))
+        });
+        if loaded.is_none() { crate::log!("lobby-diag: no font found among {paths:?}"); }
+        loaded
+    };
     if let Some(bytes) = read(&[
         r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\msyh.ttf",
